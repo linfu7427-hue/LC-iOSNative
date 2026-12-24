@@ -72,6 +72,8 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)applyModuleSettings;
 /// 只刷新桌面背景不透明度（滑杆拖动时用，不重建桌面）。
 - (void)applyWallpaperOpacity;
+/// 只刷新 Dock 背景透明度（不重建桌面，图标不受影响）。
+- (void)applyDockOpacity;
 /// 悬浮球：显示插件桌面（客体已收起或无客体时）。
 - (void)showDesktopFromFloatingBall;
 /// 悬浮球竖列设置：显示插件桌面并直接进设置页（tab 3）。

@@ -1563,6 +1563,8 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 @property (nonatomic, strong) UILabel *appCountLabel;
 @property (nonatomic, strong) UIImageView *appCountIconView;
 @property (nonatomic, strong) UIVisualEffectView *dockView;
+/// Dock 玻璃背景层（独立于图标）：透明度只作用于它，图标保持不透明。
+@property (nonatomic, strong) UIVisualEffectView *dockBackgroundView;
 @property (nonatomic, strong) UILabel *hintLabel;
 @property (nonatomic, strong) UILabel *emptyLabel;
 @property (nonatomic, strong) NSMutableArray<LCNPAppIconView *> *pageIconViews;
@@ -1692,6 +1694,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 - (void)selectTab:(NSInteger)tab;
 - (void)reloadCustomWallpaper;
 - (void)applyWallpaperOpacity;
+- (void)applyDockOpacity;
 - (void)updateWallpaperDimAnimated:(BOOL)animated;
 - (void)refreshBlueDots;
 - (void)computeBlueDots;
@@ -2219,6 +2222,15 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     self.wallpaperView.alpha = [LCNPSettings wallpaperOpacity];
 }
 
+/// Dock 背景不透明度（默认 50%）：只作用于玻璃背景层，
+/// Dock 图标与点击区域不受影响；0% 时只剩图标浮在壁纸上。
+- (void)applyDockOpacity {
+    if (self.dockBackgroundView == nil) return;
+    self.dockBackgroundView.frame = self.dockView.bounds;
+    self.dockBackgroundView.alpha = [LCNPSettings dockOpacity];
+    [self.dockView.contentView sendSubviewToBack:self.dockBackgroundView];
+}
+
 /// 深色实际生效时壁纸压暗（主题/相册图/默认渐变统一口径），
 /// 浅色恢复全透；图标文字仍白色，压暗后更清楚。
 - (void)updateWallpaperDimAnimated:(BOOL)animated {
@@ -2475,7 +2487,19 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     [self.contentView addSubview:self.appCountView];
     [self updateAppCountLabel];
 
-    self.dockView = LCNPCreateLiquidGlassViewWithoutBorder(32.0);
+    // Dock 容器本身无材质：玻璃背景独立一层垫底，图标在上层，
+    // 调 Dock 透明度只淡背景、不淡图标。
+    self.dockView = [[UIVisualEffectView alloc] initWithEffect:nil];
+    self.dockView.backgroundColor = [UIColor clearColor];
+    self.dockView.layer.cornerRadius = 32.0;
+    self.dockView.layer.cornerCurve = kCACornerCurveContinuous;
+    self.dockView.clipsToBounds = YES;
+    self.dockBackgroundView = LCNPCreateLiquidGlassViewWithoutBorder(32.0);
+    self.dockBackgroundView.userInteractionEnabled = NO;
+    self.dockBackgroundView.autoresizingMask =
+        UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [self.dockView.contentView addSubview:self.dockBackgroundView];
+    [self applyDockOpacity];
     [self.contentView addSubview:self.dockView];
 }
 
@@ -2745,6 +2769,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     // 前面抛错后面重建就不跑，表现为选布局桌面无效）。
     @try { [self reloadCustomWallpaper]; } @catch (NSException *e) {}
     @try { [self applyWallpaperOpacity]; } @catch (NSException *e) {}
+    @try { [self applyDockOpacity]; } @catch (NSException *e) {}
     @try { [self updateWallpaperDimAnimated:YES]; } @catch (NSException *e) {}
     @try { [self refreshBlueDots]; } @catch (NSException *e) {}
     @try {
@@ -2890,6 +2915,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     if (!CGRectEqualToRect(oldDockFrame, self.dockView.frame)) {
         self.needsRebuild = YES;
     }
+    self.dockBackgroundView.frame = self.dockView.bounds;
 
     BOOL searchEnabled = [LCNPSettings searchEnabled];
     CGFloat pillWidth = 76.0;
@@ -9294,6 +9320,17 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
     void (^apply)(void) = ^{
         @try {
             [self.desktopViewController applyWallpaperOpacity];
+        } @catch (NSException *exception) {
+        }
+    };
+    if ([NSThread isMainThread]) apply();
+    else dispatch_async(dispatch_get_main_queue(), apply);
+}
+
+- (void)applyDockOpacity {
+    void (^apply)(void) = ^{
+        @try {
+            [self.desktopViewController applyDockOpacity];
         } @catch (NSException *exception) {
         }
     };

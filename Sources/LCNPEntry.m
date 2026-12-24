@@ -6,6 +6,7 @@
 #import "LCNPDesktop.h"
 #import "LCNPGuest.h"
 #import "LCNPFloatingBall.h"
+#import "LCNPGuestEnhancements.h"
 
 static BOOL LCNPEntryInstalled = NO;
 static NSInteger LCNPEntryAttempts = 0;
@@ -24,6 +25,8 @@ static void LCNPEntryAttempt(void) {
             // 发信号，这里暂停/恢复自己真正在播的视频。
             [LCNPGuestManager startGuestVideoAutoPauseClassic:NO];
             [LCNPGuestManager startBackgroundKeepAlive];
+            // 客体增强：侧滑回主页手势 + 强制 120Hz（开关在悬浮球设置）。
+            [LCNPGuestEnhancements installLiveProcessEnhancements];
             LCNPEntryInstalled = YES;
             return;
         }
@@ -35,6 +38,8 @@ static void LCNPEntryAttempt(void) {
             [LCNPEnv ensureMultitaskLaunchDefaultsWithVirtualWindow:NO];
             [[LCNPDesktopManager sharedManager] installDesktop];
             [[LCNPGuestManager sharedManager] startHostMonitoring];
+            // 客体侧滑回主页：收多任务客体发来的通知收起客体。
+            [LCNPGuestEnhancements installHostEdgeSwipeHomeListener];
             [LCNPGuestManager startBackgroundKeepAlive];
             LCNPEntryInstalled = YES;
             return;
@@ -43,6 +48,7 @@ static void LCNPEntryAttempt(void) {
             [LCNPGuestManager startGuestVideoAutoPauseClassic:YES];
             [LCNPGuestManager startBackgroundKeepAlive];
             [[LCNPFloatingBallManager sharedManager] installClassicFloatingBall];
+            [LCNPGuestEnhancements installClassicGuestEnhancements];
             LCNPEntryInstalled = YES;
             return;
         }

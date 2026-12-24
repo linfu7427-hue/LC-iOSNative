@@ -63,6 +63,16 @@ typedef NS_ENUM(NSInteger, LCNPDesktopLayoutMode) {
 + (void)setFloatingBallEdgeSnapEnabled:(BOOL)enabled;
 + (void)setFloatingBallEdgeSnapDelay:(NSTimeInterval)delay;
 + (void)setFloatingBallRedDotBlinkEnabled:(BOOL)enabled;
+/// Dock 背景不透明度（alpha）：默认 50%，可调 0%–100%（0%=全透明只剩图标）。
+/// 设置页按「透明度」百分比显示（透明度 = 1 - alpha）。
++ (CGFloat)dockOpacity;
++ (void)setDockOpacity:(CGFloat)opacity;
+/// 悬浮球隐藏（显示悬浮球关）时，容器内应用右边缘左滑回主页面。默认开。
++ (BOOL)edgeSwipeHomeEnabled;
++ (void)setEdgeSwipeHomeEnabled:(BOOL)enabled;
+/// 容器内应用强制 120Hz 刷新率。默认开，客体进程下次打开应用生效。
++ (BOOL)force120HzEnabled;
++ (void)setForce120HzEnabled:(BOOL)enabled;
 + (void)setDockEnabled:(BOOL)enabled;
 + (void)setSearchEnabled:(BOOL)enabled;
 + (void)setBackgroundKeepAliveEnabled:(BOOL)enabled;

@@ -248,6 +248,26 @@ static void LCNPStabilizeAlertBackground(UIView *view) {
 + (void)setFloatingBallRedDotBlinkEnabled:(BOOL)enabled {
     [self setBool:enabled forKey:@"floatingBall.redDotBlinkEnabled"];
 }
++ (CGFloat)dockOpacity {
+    return [self doubleForKey:@"appearance.dockOpacity"
+                 defaultValue:0.50 min:0.0 max:1.0];
+}
++ (void)setDockOpacity:(CGFloat)opacity {
+    [self setDouble:LCNPClamp(opacity, 0.0, 1.0)
+             forKey:@"appearance.dockOpacity"];
+}
++ (BOOL)edgeSwipeHomeEnabled {
+    return [self boolForKey:@"floatingBall.edgeSwipeHome" defaultValue:YES];
+}
++ (void)setEdgeSwipeHomeEnabled:(BOOL)enabled {
+    [self setBool:enabled forKey:@"floatingBall.edgeSwipeHome"];
+}
++ (BOOL)force120HzEnabled {
+    return [self boolForKey:@"guest.force120Hz" defaultValue:YES];
+}
++ (void)setForce120HzEnabled:(BOOL)enabled {
+    [self setBool:enabled forKey:@"guest.force120Hz"];
+}
 + (void)setDockEnabled:(BOOL)enabled { [self setBool:enabled forKey:@"module.dock"]; }
 + (void)setSearchEnabled:(BOOL)enabled { [self setBool:enabled forKey:@"module.search"]; }
 + (void)setBackgroundKeepAliveEnabled:(BOOL)enabled {
@@ -1698,7 +1718,7 @@ titleForFooterInSection:(NSInteger)section {
         // + 隐藏应用说明 + 原生设置入口。原保活单开关已去掉。
         return 2 + (NSInteger)[self switchRows].count + 2;
     }
-    if (section == 1) return 6;
+    if (section == 1) return 7;
     if (section == 2) return (NSInteger)[self updateRows].count;
     return 3;
 }
@@ -1805,6 +1825,14 @@ titleForFooterInSection:(NSInteger)section {
             cell.accessoryView = toggle;
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
         } else if (indexPath.row == 5) {
+            // Dock 透明度：按透明百分比显示（0%=不透明，100%=全透明只剩图标）。
+            LCNPConfigureNativeCell(cell,
+                LCNPSymbolSquareImage(@"dock.rectangle", [UIColor systemTealColor]),
+                @"Dock 透明度",
+                [NSString stringWithFormat:@"%.0f%%，只透背景不透图标",
+                    (1.0 - [LCNPSettings dockOpacity]) * 100.0]);
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        } else if (indexPath.row == 6) {
             LCNPConfigureNativeCell(cell,
                 LCNPSymbolSquareImage(@"arrow.counterclockwise", [UIColor systemGrayColor]),
                 @"恢复默认背景", @"清除自定义图片与主题");
@@ -2065,6 +2093,40 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
             return;
         }
         if (indexPath.section == 1 && indexPath.row == 5) {
+            UIAlertController *sheet = [UIAlertController
+                alertControllerWithTitle:@"Dock 透明度"
+                                 message:@"0% 不透明，100% 全透明只剩图标"
+                          preferredStyle:UIAlertControllerStyleActionSheet];
+            __weak typeof(self) weakSelf = self;
+            for (NSNumber *option in @[@0, @10, @20, @30, @40, @50,
+                                       @60, @70, @80, @90, @100]) {
+                NSInteger transparency = option.integerValue;
+                NSString *title = [NSString stringWithFormat:@"%ld%%",
+                    (long)transparency];
+                NSInteger current = (NSInteger)llround(
+                    (1.0 - [LCNPSettings dockOpacity]) * 100.0);
+                if (current == transparency) {
+                    title = [@"✓ " stringByAppendingString:title];
+                }
+                [sheet addAction:[UIAlertAction actionWithTitle:title
+                    style:UIAlertActionStyleDefault
+                    handler:^(UIAlertAction *action) {
+                        [LCNPSettings setDockOpacity:
+                            1.0 - transparency / 100.0];
+                        [[LCNPDesktopManager sharedManager]
+                            applyDockOpacity];
+                        [weakSelf.tableView reloadData];
+                    }]];
+            }
+            [sheet addAction:[UIAlertAction actionWithTitle:@"取消"
+                style:UIAlertActionStyleCancel handler:nil]];
+            sheet.popoverPresentationController.sourceView = tableView;
+            sheet.popoverPresentationController.sourceRect =
+                [tableView rectForRowAtIndexPath:indexPath];
+            [self presentViewController:sheet animated:YES completion:nil];
+            return;
+        }
+        if (indexPath.section == 1 && indexPath.row == 6) {
             if (![LCNPSettings hasCustomWallpaper] &&
                 [LCNPSettings selectedWallpaperThemeID].length == 0) return;
             if ([LCNPSettings setCustomWallpaperData:nil]) {
@@ -4149,7 +4211,7 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
     return @"闲置隐藏后摸屏幕恢复；红点闪烁为悬浮球中心红点呼吸闪烁。";
 }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    return [@[@6, @1, @2][section] integerValue];
+    return [@[@8, @1, @2][section] integerValue];
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView
@@ -4171,6 +4233,8 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
             @[@"长按", @"按住 0.5 秒关闭全部应用并回桌面"],
             @[@"拖动", @"松手按速度吸附左/右/上/下四边"],
             @[@"竖列", @"竖列表点击切换，点首页回桌面，点设置进设置页。长按图标或红叉关闭该应用！"],
+            @[@"侧滑回主页", @"悬浮球隐藏时，应用里从右边缘左滑回主页面，带滑动动画"],
+            @[@"强制 120Hz", @"容器里打开的应用强制 120Hz 刷新率，下次打开应用生效"],
         ];
         title = rows[indexPath.row][0];
         detail = rows[indexPath.row][1];
@@ -4178,6 +4242,16 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
             toggle = [[UISwitch alloc] init];
             toggle.tag = 100;
             toggle.on = [LCNPSettings floatingBallEnabled];
+        }
+        if (indexPath.row == 6) {
+            toggle = [[UISwitch alloc] init];
+            toggle.tag = 600;
+            toggle.on = [LCNPSettings edgeSwipeHomeEnabled];
+        }
+        if (indexPath.row == 7) {
+            toggle = [[UISwitch alloc] init];
+            toggle.tag = 700;
+            toggle.on = [LCNPSettings force120HzEnabled];
         }
     }
     // 大小/不透明度一排两列、吸附/隐藏等待一排两列：
@@ -4208,6 +4282,8 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
 - (void)handleBallSwitch:(UISwitch *)sender {
     switch (sender.tag) {
         case 100: [LCNPSettings setFloatingBallEnabled:sender.isOn]; break;
+        case 600: [LCNPSettings setEdgeSwipeHomeEnabled:sender.isOn]; break;
+        case 700: [LCNPSettings setForce120HzEnabled:sender.isOn]; break;
         case 300: [LCNPSettings setFloatingBallIdleHideEnabled:sender.isOn]; break;
         case 400: [LCNPSettings setFloatingBallEdgeSnapEnabled:sender.isOn]; break;
         default: [LCNPSettings setFloatingBallRedDotBlinkEnabled:sender.isOn]; break;
