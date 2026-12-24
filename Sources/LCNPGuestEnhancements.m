@@ -1,7 +1,9 @@
 // LCNPGuestEnhancements.m
 // 客体增强：
-// 1. 侧滑回主页：悬浮球隐藏（「显示悬浮球」关）且开关开时，
-//    容器内应用从右边缘左滑，画面跟手滑动，松手过阈值回主页面。
+// 1. 侧滑回主页（安卓式）：悬浮球隐藏（「显示悬浮球」关）且开关开时，
+//    容器内应用左边缘右滑、右边缘左滑都可以，应用窗口本身跟手
+//    滑动（不用快照覆盖层——客体进程里覆盖窗口常不显示），松手
+//    过阈值整页滑出回主页面，未过弹回。
 //    多任务客体在 LiveProcess 里识别手势、播滑动动画，再发 Darwin
 //    通知让宿主收起客体回桌面；经典客体直接回宿主首页。
 // 2. 强制 120Hz：开关开时 hook CADisplayLink 两个帧率设置入口，
@@ -80,8 +82,10 @@ static void LCNPInstallForce120Hook(void) {
 
 @interface LCNPGuestEnhancements () <UIGestureRecognizerDelegate>
 @property (nonatomic, assign) BOOL classicMode;
-@property (nonatomic, strong) UIWindow *overlayWindow;
-@property (nonatomic, strong) UIView *snapshotView;
+@property (nonatomic, strong) UIWindow *backdropWindow;
+@property (nonatomic, weak) UIWindow *swipeWindow;
+@property (nonatomic, assign) CGAffineTransform swipeOriginalTransform;
+@property (nonatomic, assign) CGFloat swipeDirection; // +1 左边缘右滑，-1 右边缘左滑
 @property (nonatomic, assign) BOOL swipeActive;
 @end
 
@@ -152,23 +156,31 @@ static void LCNPInstallForce120Hook(void) {
 
 - (void)attachGestureToWindow:(UIWindow *)window {
     @try {
-        if (window == nil || window == self.overlayWindow) return;
+        if (window == nil || window == self.backdropWindow) return;
         // 插件自己的悬浮/覆盖窗口不装（windowLevel 高于普通应用窗口）。
         if (window.windowLevel > UIWindowLevelNormal + 1.0) return;
+        // 左右两边各装一个（安卓式双边侧滑），已装的边不重复装。
+        UIRectEdge installed = UIRectEdgeNone;
         for (UIGestureRecognizer *recognizer in window.gestureRecognizers) {
             if ([recognizer isKindOfClass:
                     [UIScreenEdgePanGestureRecognizer class]] &&
                 recognizer.delegate == (id)self) {
-                return; // 已装过
+                installed |=
+                    ((UIScreenEdgePanGestureRecognizer *)recognizer).edges;
             }
         }
-        UIScreenEdgePanGestureRecognizer *gesture =
-            [[UIScreenEdgePanGestureRecognizer alloc]
-                initWithTarget:self
-                        action:@selector(handleEdgeSwipe:)];
-        gesture.edges = UIRectEdgeRight;
-        gesture.delegate = self;
-        [window addGestureRecognizer:gesture];
+        for (NSNumber *edgeNumber in @[ @(UIRectEdgeLeft),
+                                        @(UIRectEdgeRight) ]) {
+            UIRectEdge edge = (UIRectEdge)edgeNumber.unsignedIntegerValue;
+            if (installed & edge) continue;
+            UIScreenEdgePanGestureRecognizer *gesture =
+                [[UIScreenEdgePanGestureRecognizer alloc]
+                    initWithTarget:self
+                            action:@selector(handleEdgeSwipe:)];
+            gesture.edges = edge;
+            gesture.delegate = self;
+            [window addGestureRecognizer:gesture];
+        }
     } @catch (NSException *exception) {
     }
 }
@@ -194,21 +206,25 @@ static void LCNPInstallForce120Hook(void) {
         if (hostView == nil) return;
         CGFloat width = CGRectGetWidth(hostView.bounds);
         if (width <= 0) return;
-        // 右边缘左滑：translation.x 为负，progress 0→1。
+        // 左边缘右滑 direction=+1，右边缘左滑 direction=-1。
+        CGFloat direction = (gesture.edges & UIRectEdgeLeft) ? 1.0 : -1.0;
         CGFloat translationX = [gesture translationInView:hostView].x;
-        CGFloat progress = LCNPClamp(-translationX / width, 0.0, 1.0);
+        CGFloat progress =
+            LCNPClamp(direction * translationX / width, 0.0, 1.0);
 
         switch (gesture.state) {
             case UIGestureRecognizerStateBegan:
-                [self beginSwipeSnapshot];
+                [self beginSwipeOnWindow:(UIWindow *)hostView
+                               direction:direction];
+                [self updateSwipeProgress:progress];
                 break;
             case UIGestureRecognizerStateChanged:
                 [self updateSwipeProgress:progress];
                 break;
             case UIGestureRecognizerStateEnded: {
                 CGFloat velocityX = [gesture velocityInView:hostView].x;
-                // 滑过约 1/4 屏，或快速左甩，都算回主页。
-                if (progress > 0.25 || velocityX < -600.0) {
+                // 滑过约 1/4 屏，或朝返回方向快速甩，都算回主页。
+                if (progress > 0.25 || direction * velocityX > 600.0) {
                     [self finishSwipeToHome];
                 } else {
                     [self cancelSwipe];
@@ -227,90 +243,92 @@ static void LCNPInstallForce120Hook(void) {
     }
 }
 
-/// 起手：截当前画面盖一层跟手滑动的快照，底下垫暗色，
-/// 滑开时像把应用页推走露出桌面。
-- (void)beginSwipeSnapshot {
-    if (self.swipeActive) return;
-    UIWindowScene *scene = [LCNPEnv foregroundWindowScene];
-    UIWindow *keyWindow = [LCNPEnv currentKeyWindow];
-    if (scene == nil) scene = keyWindow.windowScene;
-    if (scene == nil || keyWindow == nil) return;
-    UIView *snapshot = [keyWindow snapshotViewAfterScreenUpdates:NO];
-    if (snapshot == nil) return;
-
-    CGRect bounds = scene.coordinateSpace.bounds;
-    UIWindow *overlay = [[UIWindow alloc] initWithWindowScene:scene];
-    overlay.frame = bounds;
-    overlay.windowLevel = UIWindowLevelStatusBar - 1.0;
-    overlay.backgroundColor = [UIColor clearColor];
-    overlay.userInteractionEnabled = NO;
-    UIViewController *root = [[UIViewController alloc] init];
-    root.view.backgroundColor = [[UIColor blackColor]
-        colorWithAlphaComponent:0.35];
-    overlay.rootViewController = root;
-
-    snapshot.frame = bounds;
-    snapshot.layer.shadowColor = [UIColor blackColor].CGColor;
-    snapshot.layer.shadowOpacity = 0.35;
-    snapshot.layer.shadowRadius = 18.0;
-    snapshot.layer.shadowOffset = CGSizeMake(-6.0, 0.0);
-    [root.view addSubview:snapshot];
-
-    self.overlayWindow = overlay;
-    self.snapshotView = snapshot;
+/// 起手：不截快照，直接动应用窗口本身——客体进程里另开覆盖
+/// 窗口常不显示（上一版看不到动画的原因）。窗口下垫一层暗色
+/// 背景窗，滑开时露出，像安卓把应用页推走。
+- (void)beginSwipeOnWindow:(UIWindow *)window direction:(CGFloat)direction {
+    if (self.swipeActive || window == nil) return;
+    self.swipeWindow = window;
+    self.swipeOriginalTransform = window.transform;
+    self.swipeDirection = direction;
     self.swipeActive = YES;
-    overlay.hidden = NO;
+
+    UIWindowScene *scene = window.windowScene;
+    if (scene == nil) scene = [LCNPEnv foregroundWindowScene];
+    if (scene != nil) {
+        UIWindow *backdrop = [[UIWindow alloc] initWithWindowScene:scene];
+        backdrop.frame = scene.coordinateSpace.bounds;
+        backdrop.windowLevel = UIWindowLevelNormal - 1.0;
+        backdrop.backgroundColor = [UIColor blackColor];
+        backdrop.alpha = 0.0;
+        backdrop.userInteractionEnabled = NO;
+        UIViewController *root = [[UIViewController alloc] init];
+        root.view.backgroundColor = [UIColor blackColor];
+        backdrop.rootViewController = root;
+        backdrop.hidden = NO;
+        self.backdropWindow = backdrop;
+    }
+    // 窗口圆角+阴影，滑动时有整页被推走的层次感。
+    window.layer.cornerRadius = 28.0;
+    window.layer.masksToBounds = YES;
+    window.layer.shadowColor = [UIColor blackColor].CGColor;
+    window.layer.shadowOpacity = 0.35;
+    window.layer.shadowRadius = 18.0;
+    window.layer.shadowOffset = CGSizeMake(-direction * 6.0, 0.0);
 }
 
 - (void)updateSwipeProgress:(CGFloat)progress {
-    if (!self.swipeActive || self.snapshotView == nil) return;
-    CGFloat width = CGRectGetWidth(self.overlayWindow.bounds);
-    // 快照跟手左移，轻微缩小，露出底下暗层。
-    CGFloat scale = 1.0 - progress * 0.06;
-    CGAffineTransform move =
-        CGAffineTransformMakeTranslation(-progress * width, 0.0);
-    self.snapshotView.transform =
-        CGAffineTransformConcat(CGAffineTransformMakeScale(scale, scale),
-                                move);
-    self.snapshotView.alpha = 1.0 - progress * 0.15;
+    if (!self.swipeActive || self.swipeWindow == nil) return;
+    CGFloat width = CGRectGetWidth(self.swipeWindow.bounds);
+    // 窗口跟手移动，轻微缩小，背景暗层渐显。
+    CGFloat scale = 1.0 - progress * 0.05;
+    CGAffineTransform move = CGAffineTransformMakeTranslation(
+        self.swipeDirection * progress * width, 0.0);
+    self.swipeWindow.transform = CGAffineTransformConcat(
+        CGAffineTransformConcat(self.swipeOriginalTransform,
+                                CGAffineTransformMakeScale(scale, scale)),
+        move);
+    self.backdropWindow.alpha = progress * 0.45;
 }
 
-/// 过阈值：快照加速滑出屏幕左侧，随后真正回主页面。
+/// 过阈值：窗口加速滑出屏幕，随后真正回主页面。
 - (void)finishSwipeToHome {
-    if (!self.swipeActive) {
+    if (!self.swipeActive || self.swipeWindow == nil) {
         [self performReturnHome];
         return;
     }
-    CGFloat width = CGRectGetWidth(self.overlayWindow.bounds);
+    CGFloat width = CGRectGetWidth(self.swipeWindow.bounds);
     __weak typeof(self) weakSelf = self;
-    [UIView animateWithDuration:0.28
+    [UIView animateWithDuration:0.30
                           delay:0.0
                         options:UIViewAnimationOptionCurveEaseIn |
                                 UIViewAnimationOptionBeginFromCurrentState
                      animations:^{
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (strongSelf == nil) return;
-        strongSelf.snapshotView.transform =
-            CGAffineTransformMakeTranslation(-width, 0.0);
-        strongSelf.snapshotView.alpha = 0.6;
+        strongSelf.swipeWindow.transform = CGAffineTransformConcat(
+            strongSelf.swipeOriginalTransform,
+            CGAffineTransformMakeTranslation(
+                strongSelf.swipeDirection * width, 0.0));
+        strongSelf.backdropWindow.alpha = 0.45;
     } completion:^(BOOL finished) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (strongSelf == nil) return;
         [strongSelf performReturnHome];
-        // 回主页接管后撤覆盖层；没接管成功也撤，不挡应用。
+        // 回主页接管后还原窗口；没接管成功也还原，不挡应用。
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                     (int64_t)(0.35 * NSEC_PER_SEC)),
+                                     (int64_t)(0.40 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             [strongSelf teardownSwipeOverlay];
         });
     }];
 }
 
-/// 没过阈值：快照弹回原位。
+/// 没过阈值：窗口弹簧弹回原位。
 - (void)cancelSwipe {
-    if (!self.swipeActive) return;
+    if (!self.swipeActive || self.swipeWindow == nil) return;
     __weak typeof(self) weakSelf = self;
-    [UIView animateWithDuration:0.30
+    [UIView animateWithDuration:0.35
                           delay:0.0
          usingSpringWithDamping:0.85
           initialSpringVelocity:0.2
@@ -318,17 +336,24 @@ static void LCNPInstallForce120Hook(void) {
                      animations:^{
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (strongSelf == nil) return;
-        strongSelf.snapshotView.transform = CGAffineTransformIdentity;
-        strongSelf.snapshotView.alpha = 1.0;
+        strongSelf.swipeWindow.transform =
+            strongSelf.swipeOriginalTransform;
+        strongSelf.backdropWindow.alpha = 0.0;
     } completion:^(BOOL finished) {
         [weakSelf teardownSwipeOverlay];
     }];
 }
 
 - (void)teardownSwipeOverlay {
-    self.overlayWindow.hidden = YES;
-    self.overlayWindow = nil;
-    self.snapshotView = nil;
+    if (self.swipeWindow != nil) {
+        self.swipeWindow.transform = self.swipeOriginalTransform;
+        self.swipeWindow.layer.cornerRadius = 0.0;
+        self.swipeWindow.layer.masksToBounds = NO;
+        self.swipeWindow.layer.shadowOpacity = 0.0;
+    }
+    self.backdropWindow.hidden = YES;
+    self.backdropWindow = nil;
+    self.swipeWindow = nil;
     self.swipeActive = NO;
 }
 
