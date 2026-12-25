@@ -1783,7 +1783,9 @@ static void LCNPVideoSignalCallback(CFNotificationCenterRef center,
 //    我们后面，把刚开的保活一起掐掉，之后没人补救；
 // 2. 信号太弱：采样 ±1 再乘音量 0.01，等于数字静音，系统可
 //    判定无有效音频照样挂起；
-// 3. setCategory/setActive/play 的失败全被忽略，失败了也不重试；
+// 3. setCategory/setActive/play 的失败全被忽略，失败了也不重试
+//    （后又真机确认无声保活会抢正在播放：音乐在播时不启动、
+//    已启动就停播让位，Mix 失败也不再无 Mix 强占会话）；
 // 4. 宿主还要求已有客体状态才播，状态没登记上时宿主裸奔。
 // 加强：WillResignActive 就提前开播（还在前台、权限最足），
 // 进后台后借后台任务断言在 0.5/2/5/12 秒反复复查补播，盖过
@@ -1847,6 +1849,46 @@ static NSData *LCNPKeepAliveSilentWAV(void) {
     return data;
 }
 
+// 音乐正在播时绝不启动无声保活：真机确认保活音频会抢走系统
+// 「正在播放」，回主页面后灵动岛/锁屏不显示；关保活即恢复。
+// 音乐本身能保活进程，不需要无声垫底。构建未链接 MediaPlayer，
+// 运行时查找 MPNowPlayingInfoCenter + KVC，类不存在就当没在播。
+// 客体进程查自己的 nowPlayingInfo（isOtherAudioPlaying 不含自己），
+// 宿主进程查 isOtherAudioPlaying（客体音乐对宿主是「其他音频」）。
+static BOOL LCNPKeepAliveMusicIsPlaying(void) {
+    @try {
+        if ([AVAudioSession sharedInstance].isOtherAudioPlaying) {
+            return YES;
+        }
+        Class centerClass = NSClassFromString(@"MPNowPlayingInfoCenter");
+        SEL defaultSelector = NSSelectorFromString(@"defaultCenter");
+        if (centerClass == Nil ||
+            ![centerClass respondsToSelector:defaultSelector]) {
+            return NO;
+        }
+        id center = ((id (*)(id, SEL))objc_msgSend)(
+            (id)centerClass, defaultSelector);
+        if (center == nil) return NO;
+        id info = [center valueForKey:@"nowPlayingInfo"];
+        if (![info isKindOfClass:[NSDictionary class]] ||
+            [(NSDictionary *)info count] == 0) {
+            return NO;
+        }
+        // MPNowPlayingPlaybackStatePlaying = 1。
+        id state = [center valueForKey:@"playbackState"];
+        if ([state isKindOfClass:[NSNumber class]] &&
+            [(NSNumber *)state integerValue] == 1) {
+            return YES;
+        }
+        // MPNowPlayingInfoPropertyPlaybackRate 的键是 @"rate"。
+        id rate = [(NSDictionary *)info objectForKey:@"rate"];
+        return [rate isKindOfClass:[NSNumber class]] &&
+            [(NSNumber *)rate doubleValue] > 0.0;
+    } @catch (NSException *exception) {
+        return NO;
+    }
+}
+
 // 三合一最小化省电保护：只在 LC 本体判定，本体里没有运行任务
 // 就不保活；客体进程里它自己就是那个任务，不按任务数停。
 static BOOL LCNPKeepAlivePowerSaveShouldStop(void) {
@@ -1855,7 +1897,9 @@ static BOOL LCNPKeepAlivePowerSaveShouldStop(void) {
         [LCNPGuestManager sharedManager].states.count == 0;
 }
 
-static BOOL LCNPKeepAliveShouldRun(void) {
+// 不含音乐判定的基础条件：音乐在播时也要排复查/看门狗，
+// 音乐停了再补上保活，所以两层分开。
+static BOOL LCNPKeepAliveBaseShouldRun(void) {
     if (![LCNPSettings backgroundKeepAliveEnabled]) return NO;
     if (LCNPKeepAliveExpired) return NO;
     if (LCNPKeepAlivePowerSaveShouldStop()) return NO;
@@ -1874,26 +1918,45 @@ static void LCNPKeepAliveEndBGTask(void) {
     }
 }
 
+// 只停无声播放器、不动看门狗：音乐在播时停播让位，看门狗
+// 继续盯着，音乐停了再补保活。会话类别/激活一律不碰，
+// 免得打断音乐或抢走正在播放。
+static void LCNPKeepAliveStopPlayerOnly(void) {
+    if (LCNPKeepAlivePlayer != nil && LCNPKeepAlivePlayer.isPlaying) {
+        [LCNPKeepAlivePlayer stop];
+    }
+    LCNPKeepAlivePlayer = nil;
+    LCNPKeepAliveSavedCategory = nil;
+    LCNPKeepAliveOtherAudioWasPlaying = NO;
+}
+
 static void LCNPKeepAliveStop(void) {
     LCNPKeepAliveRetryGeneration += 1;
     [LCNPKeepAliveTimer invalidate];
     LCNPKeepAliveTimer = nil;
     LCNPKeepAliveStartedAt = nil;
     LCNPKeepAliveEndBGTask();
-    if (LCNPKeepAlivePlayer == nil) return;
-    if (LCNPKeepAlivePlayer.isPlaying) [LCNPKeepAlivePlayer stop];
+    BOOL hadPlayer = LCNPKeepAlivePlayer != nil;
+    if (hadPlayer && LCNPKeepAlivePlayer.isPlaying) {
+        [LCNPKeepAlivePlayer stop];
+    }
     LCNPKeepAlivePlayer = nil;
     AVAudioSession *session = [AVAudioSession sharedInstance];
+    BOOL musicPlaying = LCNPKeepAliveMusicIsPlaying();
     BOOL savedWasPlayback = [LCNPKeepAliveSavedCategory
         isEqualToString:AVAudioSessionCategoryPlayback];
-    if (LCNPKeepAliveSavedCategory.length > 0) {
+    // 音乐在播时不恢复类别：setCategory 可能打断客体播放。
+    if (!musicPlaying && LCNPKeepAliveSavedCategory.length > 0) {
         [session setCategory:LCNPKeepAliveSavedCategory
                  withOptions:LCNPKeepAliveSavedOptions error:nil];
-        LCNPKeepAliveSavedCategory = nil;
     }
+    LCNPKeepAliveSavedCategory = nil;
     // 进后台前类别已是 Playback 的（客体自己在放音乐/视频），
-    // 不 deactivate，免得回前台把客体自己的播放一起掐了。
-    if (!LCNPKeepAliveOtherAudioWasPlaying &&
+    // 或现在有其他音频在播，都不 deactivate，免得把客体
+    // 自己的播放一起掐了、灵动岛跟着消失。
+    if (hadPlayer && !musicPlaying &&
+        !session.isOtherAudioPlaying &&
+        !LCNPKeepAliveOtherAudioWasPlaying &&
         !savedWasPlayback) {
         [session setActive:NO
                withOptions:
@@ -1911,9 +1974,11 @@ static BOOL LCNPKeepAliveActivateSession(void) {
         withOptions:AVAudioSessionCategoryOptionMixWithOthers
               error:&error];
     if (ok) ok = [session setActive:YES error:&error];
-    if (!ok) {
-        // Mix 被拒（客体占着独占会话等）：退一步不带 Mix 再试，
-        // 保活优先于不打断——真失败时进程会被系统回收。
+    if (!ok && !LCNPKeepAliveMusicIsPlaying() &&
+        !session.isOtherAudioPlaying) {
+        // Mix 被拒且没有音乐/其他音频时才退一步不带 Mix 再试；
+        // 有音频在播时强占会话会打断播放、抢走正在播放，
+        // 直接放弃保活（音乐本身保活进程）。
         error = nil;
         ok = [session setCategory:AVAudioSessionCategoryPlayback
                             error:&error];
@@ -1922,9 +1987,47 @@ static BOOL LCNPKeepAliveActivateSession(void) {
     return ok;
 }
 
+static void LCNPKeepAliveStart(void);
+static void LCNPKeepAliveEnsureWatchdog(void) {
+    if (LCNPKeepAliveTimer != nil) return;
+    LCNPKeepAliveTimer = [NSTimer
+        timerWithTimeInterval:10.0 repeats:YES
+                        block:^(NSTimer *timer) {
+        // 三合一同款看门狗：保活时长到时自动停播（0=无限）；
+        // 省电保护下任务关完、开关被关、已回前台也停播；
+        // 音乐在播时只停无声播放器让位、看门狗保留，音乐
+        // 停了下一轮补保活；播放被打断停了：原地续播。
+        CGFloat minutes =
+            [LCNPSettings backgroundKeepAliveMinutes];
+        if (minutes > 0 && LCNPKeepAliveStartedAt != nil &&
+            [[NSDate date]
+                timeIntervalSinceDate:LCNPKeepAliveStartedAt] >=
+                minutes * 60) {
+            LCNPKeepAliveExpired = YES;
+            LCNPKeepAliveStop();
+        } else if (!LCNPKeepAliveBaseShouldRun()) {
+            LCNPKeepAliveStop();
+        } else {
+            LCNPKeepAliveStart();
+        }
+    }];
+    [[NSRunLoop mainRunLoop] addTimer:LCNPKeepAliveTimer
+                              forMode:NSRunLoopCommonModes];
+}
+
 static void LCNPKeepAliveStart(void) {
     @try {
-        if (!LCNPKeepAliveShouldRun()) return;
+        if (!LCNPKeepAliveBaseShouldRun()) return;
+        if (LCNPKeepAliveMusicIsPlaying()) {
+            // 音乐在播：无声保活让位，绝不抢正在播放；
+            // 看门狗留着，音乐停了自动补上。
+            LCNPKeepAliveStopPlayerOnly();
+            if (LCNPKeepAliveStartedAt == nil) {
+                LCNPKeepAliveStartedAt = [NSDate date];
+            }
+            LCNPKeepAliveEnsureWatchdog();
+            return;
+        }
         AVAudioSession *session = [AVAudioSession sharedInstance];
         if (LCNPKeepAlivePlayer.isPlaying) {
             // 播放器还在播，但客体可能已把会话类别改走/
@@ -1960,29 +2063,7 @@ static void LCNPKeepAliveStart(void) {
         if (LCNPKeepAliveStartedAt == nil) {
             LCNPKeepAliveStartedAt = [NSDate date];
         }
-        [LCNPKeepAliveTimer invalidate];
-        LCNPKeepAliveTimer = [NSTimer
-            timerWithTimeInterval:10.0 repeats:YES
-                            block:^(NSTimer *timer) {
-            // 三合一同款看门狗：保活时长到时自动停播（0=无限）；
-            // 省电保护下任务关完、开关被关、已回前台也停播；
-            // 播放被系统打断停了或会话被客体改走：原地续播。
-            CGFloat minutes =
-                [LCNPSettings backgroundKeepAliveMinutes];
-            if (minutes > 0 && LCNPKeepAliveStartedAt != nil &&
-                [[NSDate date]
-                    timeIntervalSinceDate:LCNPKeepAliveStartedAt] >=
-                    minutes * 60) {
-                LCNPKeepAliveExpired = YES;
-                LCNPKeepAliveStop();
-            } else if (!LCNPKeepAliveShouldRun()) {
-                LCNPKeepAliveStop();
-            } else {
-                LCNPKeepAliveStart();
-            }
-        }];
-        [[NSRunLoop mainRunLoop] addTimer:LCNPKeepAliveTimer
-                                  forMode:NSRunLoopCommonModes];
+        LCNPKeepAliveEnsureWatchdog();
     } @catch (NSException *exception) {
         // 保活失败绝不带崩宿主/客体。
     }
@@ -1992,7 +2073,9 @@ static void LCNPKeepAliveStart(void) {
 // 任务断言争取执行窗口，在几个时间点复查补播。回前台/停播
 // 时代次递增，旧复查自动作废。
 static void LCNPKeepAliveScheduleRetries(void) {
-    if (!LCNPKeepAliveShouldRun()) return;
+    // 音乐在播也要排复查：Start 内部会让位并留看门狗，
+    // 音乐若在复查窗口内停了能立刻补保活。
+    if (!LCNPKeepAliveBaseShouldRun()) return;
     LCNPKeepAliveEnsureBGTaskInitialized();
     if (LCNPKeepAliveBGTask == UIBackgroundTaskInvalid) {
         LCNPKeepAliveBGTask = [UIApplication.sharedApplication
@@ -2008,7 +2091,7 @@ static void LCNPKeepAliveScheduleRetries(void) {
                           (int64_t)(delay.doubleValue * NSEC_PER_SEC)),
             dispatch_get_main_queue(), ^{
             if (generation != LCNPKeepAliveRetryGeneration) return;
-            if (!LCNPKeepAliveShouldRun()) return;
+            if (!LCNPKeepAliveBaseShouldRun()) return;
             LCNPKeepAliveStart();
             if (delay.doubleValue >= 12.0) {
                 // 复查完释放断言，之后靠音频本身保活。
@@ -2072,7 +2155,7 @@ static void LCNPKeepAliveScheduleRetries(void) {
 
 + (void)syncBackgroundKeepAlive {
     LCNPKeepAliveExpired = NO;
-    if (LCNPKeepAliveShouldRun()) {
+    if (LCNPKeepAliveBaseShouldRun()) {
         LCNPKeepAliveStart();
         LCNPKeepAliveScheduleRetries();
     } else {

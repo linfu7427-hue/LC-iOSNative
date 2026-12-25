@@ -1,9 +1,12 @@
 // LCNPGuestEnhancements.m
 // 客体增强：
-// 1. 侧滑回主页（安卓式）：悬浮球隐藏（「显示悬浮球」关）且开关开时，
-//    容器内应用左边缘右滑、右边缘左滑都可以，应用窗口本身跟手
-//    滑动（不用快照覆盖层——客体进程里覆盖窗口常不显示），松手
-//    过阈值整页滑出回主页面，未过弹回。
+// 1. 侧滑回主页（安卓 predictive back 式）：悬浮球隐藏
+//    （「显示悬浮球」关）且开关开时，容器内应用左边缘右滑、
+//    右边缘左滑都可以，边缘伸出小箭头胶囊（小啾啾）跟手指，
+//    应用窗口轻微缩放+小幅平移（不整窗滑出），松手过阈值
+//    胶囊伸满确认后回主页面，未过弹回。回主页前同步还原
+//    窗口——旧版靠延迟定时器还原，客体被收起后进程挂起、
+//    定时器不跑，多次返回后卡白/灰屏（真机录屏确认）。
 //    多任务客体在 LiveProcess 里识别手势、播滑动动画，再发 Darwin
 //    通知让宿主收起客体回桌面；经典客体直接回宿主首页。
 // 2. 强制 120Hz：开关开时 hook CADisplayLink 两个帧率设置入口，
@@ -82,11 +85,16 @@ static void LCNPInstallForce120Hook(void) {
 
 @interface LCNPGuestEnhancements () <UIGestureRecognizerDelegate>
 @property (nonatomic, assign) BOOL classicMode;
+@property (nonatomic, assign) BOOL gestureInstalled;
 @property (nonatomic, strong) UIWindow *backdropWindow;
+@property (nonatomic, strong) UIWindow *pillWindow;
+@property (nonatomic, strong) UIView *pillView;
 @property (nonatomic, weak) UIWindow *swipeWindow;
 @property (nonatomic, assign) CGAffineTransform swipeOriginalTransform;
 @property (nonatomic, assign) CGFloat swipeDirection; // +1 左边缘右滑，-1 右边缘左滑
+@property (nonatomic, assign) CGFloat swipeTouchY;
 @property (nonatomic, assign) BOOL swipeActive;
+@property (nonatomic, assign) BOOL swipeGestureEnded;
 @end
 
 @implementation LCNPGuestEnhancements
@@ -121,6 +129,11 @@ static void LCNPInstallForce120Hook(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         @try {
             self.classicMode = classic;
+            if (self.gestureInstalled) {
+                [self attachGestureToKeyWindow];
+                return;
+            }
+            self.gestureInstalled = YES;
             // 窗口会换（客体场景重建、弹窗成 key）：每次有窗口成 key
             // 都补装手势，已装过的窗口不重复装。
             [[NSNotificationCenter defaultCenter]
@@ -139,13 +152,23 @@ static void LCNPInstallForce120Hook(void) {
     });
 }
 
+/// 白屏保险：手势已结束但 swipe 状态残留（动画 completion
+/// 没跑、进程被挂起过），回前台/窗口成 key 时强制还原。
+- (void)teardownStaleSwipeIfNeeded {
+    if (self.swipeActive && self.swipeGestureEnded) {
+        [self teardownSwipeOverlay];
+    }
+}
+
 - (void)handleWindowDidBecomeKey:(NSNotification *)notification {
+    [self teardownStaleSwipeIfNeeded];
     if ([notification.object isKindOfClass:[UIWindow class]]) {
         [self attachGestureToWindow:(UIWindow *)notification.object];
     }
 }
 
 - (void)handleDidBecomeActive {
+    [self teardownStaleSwipeIfNeeded];
     [self attachGestureToKeyWindow];
 }
 
@@ -156,7 +179,8 @@ static void LCNPInstallForce120Hook(void) {
 
 - (void)attachGestureToWindow:(UIWindow *)window {
     @try {
-        if (window == nil || window == self.backdropWindow) return;
+        if (window == nil || window == self.backdropWindow ||
+            window == self.pillWindow) return;
         // 插件自己的悬浮/覆盖窗口不装（windowLevel 高于普通应用窗口）。
         if (window.windowLevel > UIWindowLevelNormal + 1.0) return;
         // 左右两边各装一个（安卓式双边侧滑），已装的边不重复装。
@@ -211,6 +235,7 @@ static void LCNPInstallForce120Hook(void) {
         CGFloat translationX = [gesture translationInView:hostView].x;
         CGFloat progress =
             LCNPClamp(direction * translationX / width, 0.0, 1.0);
+        self.swipeTouchY = [gesture locationInView:hostView].y;
 
         switch (gesture.state) {
             case UIGestureRecognizerStateBegan:
@@ -222,6 +247,7 @@ static void LCNPInstallForce120Hook(void) {
                 [self updateSwipeProgress:progress];
                 break;
             case UIGestureRecognizerStateEnded: {
+                self.swipeGestureEnded = YES;
                 CGFloat velocityX = [gesture velocityInView:hostView].x;
                 // 滑过约 1/4 屏，或朝返回方向快速甩，都算回主页。
                 if (progress > 0.25 || direction * velocityX > 600.0) {
@@ -233,6 +259,7 @@ static void LCNPInstallForce120Hook(void) {
             }
             case UIGestureRecognizerStateCancelled:
             case UIGestureRecognizerStateFailed:
+                self.swipeGestureEnded = YES;
                 [self cancelSwipe];
                 break;
             default:
@@ -243,15 +270,16 @@ static void LCNPInstallForce120Hook(void) {
     }
 }
 
-/// 起手：不截快照，直接动应用窗口本身——客体进程里另开覆盖
-/// 窗口常不显示（上一版看不到动画的原因）。窗口下垫一层暗色
-/// 背景窗，滑开时露出，像安卓把应用页推走。
+/// 起手：安卓 predictive back 式——边缘小箭头胶囊（小啾啾）
+/// 放在独立 overlay 窗口（不抢 key、不吃触摸），应用窗口
+/// 本身只轻微缩放+小幅平移，窗口下垫暗色背景窗渐显。
 - (void)beginSwipeOnWindow:(UIWindow *)window direction:(CGFloat)direction {
     if (self.swipeActive || window == nil) return;
     self.swipeWindow = window;
     self.swipeOriginalTransform = window.transform;
     self.swipeDirection = direction;
     self.swipeActive = YES;
+    self.swipeGestureEnded = NO;
 
     UIWindowScene *scene = window.windowScene;
     if (scene == nil) scene = [LCNPEnv foregroundWindowScene];
@@ -267,8 +295,44 @@ static void LCNPInstallForce120Hook(void) {
         backdrop.rootViewController = root;
         backdrop.hidden = NO;
         self.backdropWindow = backdrop;
+
+        // 小啾啾：深色半透明胶囊 + 白色箭头，箭头朝返回
+        // 方向（左边缘朝左、右边缘朝右），随 progress 伸出。
+        UIWindow *pillWindow = [[UIWindow alloc] initWithWindowScene:scene];
+        pillWindow.frame = scene.coordinateSpace.bounds;
+        pillWindow.windowLevel = UIWindowLevelNormal + 10.0;
+        pillWindow.backgroundColor = [UIColor clearColor];
+        pillWindow.userInteractionEnabled = NO;
+        UIViewController *pillRoot = [[UIViewController alloc] init];
+        pillRoot.view.backgroundColor = [UIColor clearColor];
+        pillRoot.view.userInteractionEnabled = NO;
+        pillWindow.rootViewController = pillRoot;
+
+        UIView *pill = [[UIView alloc] initWithFrame:CGRectZero];
+        pill.backgroundColor = [[UIColor blackColor]
+            colorWithAlphaComponent:0.55];
+        pill.layer.masksToBounds = YES;
+        pill.userInteractionEnabled = NO;
+        NSString *symbolName = direction > 0 ? @"chevron.left"
+                                             : @"chevron.right";
+        UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration
+            configurationWithPointSize:17.0
+                              weight:UIImageSymbolWeightSemibold];
+        UIImageView *arrow = [[UIImageView alloc]
+            initWithImage:[UIImage systemImageNamed:symbolName
+                                  withConfiguration:config]];
+        arrow.tintColor = [UIColor whiteColor];
+        arrow.contentMode = UIViewContentModeCenter;
+        arrow.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+            UIViewAutoresizingFlexibleHeight;
+        arrow.frame = pill.bounds;
+        [pill addSubview:arrow];
+        [pillRoot.view addSubview:pill];
+        pillWindow.hidden = NO;
+        self.pillWindow = pillWindow;
+        self.pillView = pill;
     }
-    // 窗口圆角+阴影，滑动时有整页被推走的层次感。
+    // 窗口圆角+阴影，缩放时有整页被推走的层次感。
     window.layer.cornerRadius = 28.0;
     window.layer.masksToBounds = YES;
     window.layer.shadowColor = [UIColor blackColor].CGColor;
@@ -277,56 +341,89 @@ static void LCNPInstallForce120Hook(void) {
     window.layer.shadowOffset = CGSizeMake(-direction * 6.0, 0.0);
 }
 
+/// 胶囊按 stretch（0–1）从边缘伸出：宽 0→46、高 52→72，
+/// 纵向中心跟手指（钳在屏内），靠屏边一侧直角、内侧圆角。
+- (void)layoutPillWithStretch:(CGFloat)stretch {
+    if (self.pillView == nil || self.pillWindow == nil) return;
+    CGRect bounds = self.pillWindow.bounds;
+    CGFloat pillWidth = 46.0 * stretch;
+    CGFloat pillHeight = 52.0 + 20.0 * stretch;
+    CGFloat centerY = LCNPClamp(self.swipeTouchY,
+                                pillHeight / 2.0 + 8.0,
+                                CGRectGetHeight(bounds) -
+                                    pillHeight / 2.0 - 8.0);
+    CGFloat x = self.swipeDirection > 0
+        ? 0.0
+        : CGRectGetWidth(bounds) - pillWidth;
+    self.pillView.frame = CGRectMake(x, centerY - pillHeight / 2.0,
+                                     pillWidth, pillHeight);
+    self.pillView.layer.cornerRadius = pillHeight / 2.0;
+    self.pillView.layer.maskedCorners = self.swipeDirection > 0
+        ? (kCALayerMaxXMinYCorner | kCALayerMaxXMaxYCorner)
+        : (kCALayerMinXMinYCorner | kCALayerMinXMaxYCorner);
+    self.pillView.alpha = LCNPClamp(stretch * 2.0, 0.0, 1.0);
+}
+
 - (void)updateSwipeProgress:(CGFloat)progress {
     if (!self.swipeActive || self.swipeWindow == nil) return;
     CGFloat width = CGRectGetWidth(self.swipeWindow.bounds);
-    // 窗口跟手移动，轻微缩小，背景暗层渐显。
-    CGFloat scale = 1.0 - progress * 0.05;
+    // 安卓 predictive back：窗口缩到约 0.92 + 小幅平移，
+    // 不整窗滑出；胶囊在滑过 1/4 屏（回主页阈值）时伸满。
+    CGFloat eased = LCNPClamp(progress * 2.0, 0.0, 1.0);
+    CGFloat scale = 1.0 - eased * 0.08;
     CGAffineTransform move = CGAffineTransformMakeTranslation(
-        self.swipeDirection * progress * width, 0.0);
+        self.swipeDirection * eased * width * 0.06, 0.0);
     self.swipeWindow.transform = CGAffineTransformConcat(
         CGAffineTransformConcat(self.swipeOriginalTransform,
                                 CGAffineTransformMakeScale(scale, scale)),
         move);
-    self.backdropWindow.alpha = progress * 0.45;
+    self.backdropWindow.alpha = eased * 0.25;
+    [self layoutPillWithStretch:LCNPClamp(progress / 0.25, 0.0, 1.0)];
 }
 
-/// 过阈值：窗口加速滑出屏幕，随后真正回主页面。
+/// 过阈值：胶囊伸满确认、窗口缩到 0.92，随后同步还原
+/// 窗口再回主页面。还原绝不能靠延迟定时器——客体被宿主
+/// 收起后进程挂起，定时器不跑，残留 transform/backdrop
+/// 会让下次打开卡白/灰屏（旧版真机 bug）。
 - (void)finishSwipeToHome {
     if (!self.swipeActive || self.swipeWindow == nil) {
+        [self teardownSwipeOverlay];
         [self performReturnHome];
         return;
     }
     CGFloat width = CGRectGetWidth(self.swipeWindow.bounds);
     __weak typeof(self) weakSelf = self;
-    [UIView animateWithDuration:0.30
+    [UIView animateWithDuration:0.18
                           delay:0.0
-                        options:UIViewAnimationOptionCurveEaseIn |
+                        options:UIViewAnimationOptionCurveEaseOut |
                                 UIViewAnimationOptionBeginFromCurrentState
                      animations:^{
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (strongSelf == nil) return;
+        CGAffineTransform move = CGAffineTransformMakeTranslation(
+            strongSelf.swipeDirection * width * 0.06, 0.0);
         strongSelf.swipeWindow.transform = CGAffineTransformConcat(
-            strongSelf.swipeOriginalTransform,
-            CGAffineTransformMakeTranslation(
-                strongSelf.swipeDirection * width, 0.0));
-        strongSelf.backdropWindow.alpha = 0.45;
+            CGAffineTransformConcat(strongSelf.swipeOriginalTransform,
+                                    CGAffineTransformMakeScale(0.92, 0.92)),
+            move);
+        strongSelf.backdropWindow.alpha = 0.25;
+        [strongSelf layoutPillWithStretch:1.0];
     } completion:^(BOOL finished) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (strongSelf == nil) return;
+        // 先同步 teardown 还原，再回主页；finished 真假都一样。
+        [strongSelf teardownSwipeOverlay];
         [strongSelf performReturnHome];
-        // 回主页接管后还原窗口；没接管成功也还原，不挡应用。
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                     (int64_t)(0.40 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            [strongSelf teardownSwipeOverlay];
-        });
     }];
 }
 
-/// 没过阈值：窗口弹簧弹回原位。
+/// 没过阈值：窗口弹簧弹回原位、胶囊收回边缘。
 - (void)cancelSwipe {
-    if (!self.swipeActive || self.swipeWindow == nil) return;
+    if (!self.swipeActive) return;
+    if (self.swipeWindow == nil) {
+        [self teardownSwipeOverlay];
+        return;
+    }
     __weak typeof(self) weakSelf = self;
     [UIView animateWithDuration:0.35
                           delay:0.0
@@ -339,22 +436,32 @@ static void LCNPInstallForce120Hook(void) {
         strongSelf.swipeWindow.transform =
             strongSelf.swipeOriginalTransform;
         strongSelf.backdropWindow.alpha = 0.0;
+        [strongSelf layoutPillWithStretch:0.0];
     } completion:^(BOOL finished) {
+        // finished 真假都 teardown，绝不留残留状态。
         [weakSelf teardownSwipeOverlay];
     }];
 }
 
 - (void)teardownSwipeOverlay {
     if (self.swipeWindow != nil) {
+        // 先停掉窗口上未跑完的动画，再同步还原，防动画
+        // completion 之后又把 transform 写回去。
+        [self.swipeWindow.layer removeAllAnimations];
         self.swipeWindow.transform = self.swipeOriginalTransform;
         self.swipeWindow.layer.cornerRadius = 0.0;
         self.swipeWindow.layer.masksToBounds = NO;
         self.swipeWindow.layer.shadowOpacity = 0.0;
+        self.swipeWindow.layer.shadowOffset = CGSizeZero;
     }
     self.backdropWindow.hidden = YES;
     self.backdropWindow = nil;
+    self.pillWindow.hidden = YES;
+    self.pillWindow = nil;
+    self.pillView = nil;
     self.swipeWindow = nil;
     self.swipeActive = NO;
+    self.swipeGestureEnded = NO;
 }
 
 - (void)performReturnHome {
